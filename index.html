@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Book ISBN Scanner Test</title>
+  <script src="https://unpkg.com/html5-qrcode"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 520px; margin: 0 auto; padding: 16px; }
+    button { padding: 10px 14px; font-size: 16px; margin-right: 8px; cursor: pointer; }
+    #reader { width: 100%; margin: 14px 0; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 14px; margin: 14px 0; display: none; }
+    .card img { max-width: 96px; border-radius: 6px; display: block; margin-bottom: 10px; }
+    .book { border-bottom: 1px solid #eee; padding: 10px 0; }
+    .muted { color: #666; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <h1>Book Scanner Test</h1>
+  <p class="muted">Point your rear camera at the ISBN barcode on the back of a book.</p>
+
+  <button id="startBtn" type="button">Start Camera</button>
+  <button id="stopBtn" type="button" disabled>Stop Camera</button>
+
+  <div id="reader"></div>
+  <p id="status" class="muted">Idle</p>
+
+  <div id="preview" class="card">
+    <img id="cover" alt="Book cover" />
+    <div id="title" style="font-weight: 700; font-size: 18px;"></div>
+    <div id="isbn" class="muted"></div>
+    <br />
+    <button id="saveBtn" type="button">Save to My List</button>
+    <button id="scanAgainBtn" type="button">Scan Another</button>
+  </div>
+
+  <h2>Saved Books (This Phone Only)</h2>
+  <div id="savedList"></div>
+
+  <script>
+    const STORAGE_KEY = "beginner_book_scans_v1";
+    const scanner = new Html5Qrcode("reader");
+    let running = false;
+    let pendingBook = null;
+
+    const statusEl = document.getElementById("status");
+    const previewEl = document.getElementById("preview");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+
+    function loadBooks() {
+      try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+      } catch {
+        return [];
+      }
+    }
+
+    function renderBooks() {
+      const books = loadBooks();
+      const container = document.getElementById("savedList");
+      if (!books.length) {
+        container.innerHTML = '<p class="muted">No books saved yet.</p>';
+        return;
+      }
+      container.innerHTML = books
+        .map((b) => `<div class="book"><strong>${escapeHtml(b.title)}</strong><div class="muted">ISBN: ${escapeHtml(b.isbn)}</div></div>`)
+        .join("");
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, (m) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[m]));
+    }
+
+    async function lookupBook(isbn) {
+      statusEl.textContent = `Looking up ISBN ${isbn}...`;
+      let title = `Unknown title (${isbn})`;
+      try {
+        const res = await fetch(`https://openlibrary.org/isbn/${encodeURIComponent(isbn)}.json`);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.title) title = data.title;
+        }
+      } catch {
+        // Keep fallback title if offline or blocked
+      }
+
+      pendingBook = {
+        isbn,
+        title,
+        coverUrl: `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(isbn)}-M.jpg`,
+        scannedAt: new Date().toISOString()
+      };
+
+      document.getElementById("title").textContent = pendingBook.title;
+      document.getElementById("isbn").textContent = `ISBN: ${pendingBook.isbn}`;
+      const coverEl = document.getElementById("cover");
+      coverEl.src = pendingBook.coverUrl;
+      coverEl.onerror = () => { coverEl.style.display = "none"; };
+      coverEl.style.display = "block";
+      previewEl.style.display = "block";
+      statusEl.textContent = "Confirm the book below.";
+    }
+
+    async function stopScanner() {
+      if (!running) return;
+      await scanner.stop();
+      running = false;
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+    }
+
+    startBtn.addEventListener("click", async () => {
+      previewEl.style.display = "none";
+      statusEl.textContent = "Requesting camera...";
+      try {
+        await scanner.start(
+          { facingMode: "environment" },
+          { fps: 10, qrbox: { width: 260, height: 140 } },
+          async (decodedText) => {
+            const digits = decodedText.replace(/[^0-9X]/gi, "");
+            await stopScanner();
+            await lookupBook(digits);
+          },
+          () => {}
+        );
+        running = true;
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        statusEl.textContent = "Scanning...";
+      } catch (err) {
+        statusEl.textContent = `Camera error: ${err?.message || err}`;
+      }
+    });
+
+    stopBtn.addEventListener("click", async () => {
+      await stopScanner();
+      statusEl.textContent = "Stopped.";
+    });
+
+    document.getElementById("saveBtn").addEventListener("click", () => {
+      if (!pendingBook) return;
+      const books = loadBooks();
+      if (!books.some((b) => b.isbn === pendingBook.isbn)) {
+        books.unshift(pendingBook);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(books));
+      }
+      pendingBook = null;
+      previewEl.style.display = "none";
+      renderBooks();
+      statusEl.textContent = "Saved!";
+    });
+
+    document.getElementById("scanAgainBtn").addEventListener("click", () => {
+      pendingBook = null;
+      previewEl.style.display = "none";
+      startBtn.click();
+    });
+
+    renderBooks();
+  </script>
+</body>
+</html>
