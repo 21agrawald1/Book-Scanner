@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Book ISBN Scanner</title>
-  <script src="https://unpkg.com/html5-qrcode@2.3.9"></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 540px; margin: 0 auto; padding: 16px; }
     button, select, input[type="text"] {
@@ -36,7 +36,7 @@
   <div class="panel">
     <label for="cameraSelect" class="muted">Camera</label>
     <select id="cameraSelect" aria-label="Choose camera">
-      <option value="">Camera list loads when you tap Start Camera</option>
+      <option value="">Default rear camera (loads list after permission)</option>
     </select>
 
     <div class="row">
@@ -46,4 +46,184 @@
 
     <div style="margin-top: 8px;">
       <label class="muted" for="photoInput">Native camera / photo fallback:</label><br />
-      <input id="photoInput" type="file" accept="image/*" capture="environment
+      <input id="photoInput" type="file" accept="image/*" capture="environment" />
+    </div>
+  </div>
+
+  <div class="panel">
+    <label class="muted" for="manualIsbn">Manual ISBN-13 lookup (for stickers or glare):</label>
+    <div class="row">
+      <input id="manualIsbn" type="text" inputmode="numeric" placeholder="e.g. 9781407132105" />
+      <button id="lookupBtn" class="secondary" type="button">Look Up</button>
+    </div>
+  </div>
+
+  <div id="reader"></div>
+  <p id="status" class="muted">Idle</p>
+
+  <div id="preview" class="card">
+    <img id="cover" alt="Book cover" />
+    <div id="title" style="font-weight: 700; font-size: 18px;"></div>
+    <div id="isbn" class="muted"></div>
+    <div class="row" style="margin-top: 10px;">
+      <button id="saveBtn" type="button">Save to My List</button>
+      <button id="scanAgainBtn" class="secondary" type="button">Scan Another</button>
+    </div>
+  </div>
+
+  <div class="row" style="justify-content: space-between; margin-top: 20px;">
+    <h2 style="margin: 0;">Saved Books (This Phone Only)</h2>
+    <button id="clearBtn" class="secondary" type="button" style="padding: 6px 10px; font-size: 13px;">Clear</button>
+  </div>
+  <div id="savedList"></div>
+
+  <script>
+    const STORAGE_KEY = "beginner_book_scans_v2";
+    const statusEl = document.getElementById("status");
+    const previewEl = document.getElementById("preview");
+    const cameraSelect = document.getElementById("cameraSelect");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const manualInput = document.getElementById("manualIsbn");
+
+    window.addEventListener("error", (e) => {
+      statusEl.textContent = `Page error: ${e.message}`;
+    });
+    window.addEventListener("unhandledrejection", (e) => {
+      statusEl.textContent = `Promise error: ${e.reason?.message || e.reason}`;
+    });
+
+    if (typeof Html5Qrcode === "undefined") {
+      statusEl.textContent = "Page error: Html5Qrcode failed to load from CDN.";
+    }
+
+    const scanner = typeof Html5Qrcode !== "undefined" ? new Html5Qrcode("reader") : null;
+
+    let running = false;
+    let pendingBook = null;
+    let lastCandidate = "";
+    let candidateHits = 0;
+    let handlingHit = false;
+
+    function loadBooks() {
+      try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+      } catch {
+        return [];
+      }
+    }
+
+    function saveBooks(books) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(books));
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, (m) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[m]));
+    }
+
+    function isValidIsbn13(digits) {
+      if (!/^(978|979)\d{10}$/.test(digits)) return false;
+      let sum = 0;
+      for (let i = 0; i < 12; i++) {
+        const n = Number(digits[i]);
+        sum += i % 2 === 0 ? n : n * 3;
+      }
+      const check = (10 - (sum % 10)) % 10;
+      return check === Number(digits[12]);
+    }
+
+    function normalizeIsbn13(raw) {
+      const cleaned = String(raw || "").replace(/[^0-9]/g, "");
+      return isValidIsbn13(cleaned) ? cleaned : null;
+    }
+
+    function renderBooks() {
+      const books = loadBooks();
+      const container = document.getElementById("savedList");
+      if (!books.length) {
+        container.innerHTML = '<p class="muted">No books saved yet.</p>';
+        return;
+      }
+      container.innerHTML = books
+        .map((b, idx) => `
+          <div class="book">
+            <div>
+              <strong>${escapeHtml(b.title)}</strong>
+              <div class="muted">ISBN: ${escapeHtml(b.isbn)}</div>
+            </div>
+            <button class="secondary" type="button" data-remove="${idx}" style="padding: 6px 10px; font-size: 13px;">Remove</button>
+          </div>
+        `)
+        .join("");
+
+      container.querySelectorAll("[data-remove]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const i = Number(btn.getAttribute("data-remove"));
+          const next = loadBooks();
+          next.splice(i, 1);
+          saveBooks(next);
+          renderBooks();
+        });
+      });
+    }
+
+    async function populateCamerasAfterStart() {
+      if (!scanner || typeof Html5Qrcode.getCameras !== "function") return;
+      try {
+        const devices = await Html5Qrcode.getCameras();
+        if (!devices.length) return;
+        const previous = cameraSelect.value;
+        cameraSelect.innerHTML = devices
+          .map((d, i) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.label || `Camera ${i + 1}`)}</option>`)
+          .join("");
+        if (previous && devices.some((d) => d.id === previous)) {
+          cameraSelect.value = previous;
+          return;
+        }
+        const backIndex = devices.findIndex((d) => /back|rear|environment/i.test(d.label));
+        if (backIndex >= 0) cameraSelect.selectedIndex = backIndex;
+      } catch {
+        // Ignore camera enumeration errors on restricted browsers
+      }
+    }
+
+    async function lookupBook(isbn) {
+      statusEl.textContent = `Looking up ISBN ${isbn}...`;
+      let title = `Unknown title (${isbn})`;
+      try {
+        const res = await fetch(`https://openlibrary.org/isbn/${encodeURIComponent(isbn)}.json`);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.title) title = data.title;
+        }
+      } catch {
+        // Keep fallback title if offline or blocked
+      }
+
+      pendingBook = {
+        isbn,
+        title,
+        coverUrl: `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(isbn)}-M.jpg`,
+        scannedAt: new Date().toISOString()
+      };
+
+      document.getElementById("title").textContent = pendingBook.title;
+      document.getElementById("isbn").textContent = `ISBN: ${pendingBook.isbn}`;
+      const coverEl = document.getElementById("cover");
+      coverEl.src = pendingBook.coverUrl;
+      coverEl.onerror = () => { coverEl.style.display = "none"; };
+      coverEl.style.display = "block";
+      previewEl.style.display = "block";
+      statusEl.textContent = "Confirm the book below.";
+    }
+
+    async function stopScanner() {
+      if (!scanner || !running) return;
+      try {
+        await scanner.stop();
+      } finally {
+        running = false;
+        handlingHit = false;
+        startBtn.
